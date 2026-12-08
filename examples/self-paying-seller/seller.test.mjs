@@ -182,3 +182,26 @@ test("a settlement failure never serves the answer", async () => {
     await failing.close();
   }
 });
+
+test("a torn ledger line neither crashes status nor swallows the next settled call", async () => {
+  const fac2 = await stubFacilitator();
+  const torn = join(await mkdtemp(join(tmpdir(), "seller-torn-")), "seller-ledger.jsonl");
+  const settled = JSON.stringify({ at: "2026-12-08T00:00:00.000Z", amount: "2000", tx: "0x" + "ab".repeat(32), payer: BUYER.address });
+  // the home stopped mid-append: a partial JSON fragment with no trailing newline
+  await writeFile(torn, `${settled}\n{"at":"2026-12-08T01:00:00.000Z","amount":"20`);
+  const other = await createSeller({ payTo: PAY_TO, price: "$0.002", facilitatorUrl: fac2.url, ledgerPath: torn, log: () => {} });
+  const addr = await other.listen(0, "127.0.0.1");
+  try {
+    const before = await fetch(`http://127.0.0.1:${addr.port}/v1/status`);
+    assert.equal(before.status, 200);
+    assert.equal((await before.json()).earned.calls, 1);
+    const out = await buy(`http://127.0.0.1:${addr.port}/v1/hello`, { account: BUYER });
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    const after = await (await fetch(`http://127.0.0.1:${addr.port}/v1/status`)).json();
+    assert.equal(after.earned.calls, 2);
+    assert.equal(after.earned.usdc, 0.004);
+  } finally {
+    await other.close();
+    await fac2.close();
+  }
+});

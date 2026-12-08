@@ -90,11 +90,33 @@ function fail(res, error) {
 }
 
 async function readLedger(path) {
+  let text;
   try {
-    return (await readFile(path, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    text = await readFile(path, "utf8");
   } catch (err) {
     if (err.code === "ENOENT") return [];
     throw err;
+  }
+  const entries = [];
+  for (const line of text.split("\n").filter(Boolean)) {
+    try {
+      const entry = JSON.parse(line);
+      if (typeof entry !== "object" || entry === null || !/^\d+$/.test(entry.amount ?? "")) continue;
+      entries.push(entry);
+    } catch {
+      // a torn line (the home stopped mid-append): skip it, the settled lines still count
+    }
+  }
+  return entries;
+}
+
+/** Ends a torn last ledger line so the next settled call is not glued onto the fragment and lost. */
+async function endTornLedgerLine(path) {
+  try {
+    const text = await readFile(path, "utf8");
+    if (text.length > 0 && !text.endsWith("\n")) await appendFile(path, "\n", { mode: 0o600 });
+  } catch (err) {
+    if (err.code !== "ENOENT") console.error(`seller ledger ${path}: ${err.message}`);
   }
 }
 
@@ -116,6 +138,7 @@ export async function createSeller({
   const resourceServer = new x402ResourceServer(facilitator).register(NETWORK, new ExactEvmScheme());
   const x402 = new x402HTTPResourceServer(resourceServer, protectedRoutes(payTo, price));
   await x402.initialize();
+  await endTornLedgerLine(ledgerPath);
 
   const paidHandlers = {
     "GET /v1/hello": (req) => {
@@ -151,7 +174,13 @@ export async function createSeller({
       return fail(res, error);
     }
     if (result.type === "no-payment-required") {
-      if (req.method === "GET" && adapter.getPath() === "/v1/status") return send(res, { status: 200, body: await status() });
+      if (req.method === "GET" && adapter.getPath() === "/v1/status") {
+        try {
+          return send(res, { status: 200, body: await status() });
+        } catch (error) {
+          return fail(res, error);
+        }
+      }
       return send(res, { status: 404, body: { error: "not found" } });
     }
     if (result.type === "payment-error") return send(res, result.response);
