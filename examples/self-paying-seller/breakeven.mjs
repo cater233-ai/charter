@@ -10,18 +10,37 @@
 export const DOOR = "https://charterhome.dev";
 export const USDC_DECIMALS = 6;
 
-/** "$0.002" -> 0.002 (x402 price syntax for USDC dollars). */
-export function dollars(price) {
-  const m = /^\$([0-9]+(?:\.[0-9]+)?)$/.exec(String(price).trim());
+function parsePrice(price) {
+  const m = /^\$([0-9]+)(?:\.([0-9]+))?$/.exec(String(price).trim());
   if (!m) throw new Error(`price must look like "$0.002", got ${price}`);
-  const d = Number(m[1]);
+  return { whole: m[1], fraction: m[2] ?? "" };
+}
+
+/**
+ * "$0.002" -> 0.002 (x402 price syntax for USDC dollars). USDC amounts are
+ * base units with 6 decimals, and x402 truncates a price to those units, so
+ * a price with a non-zero digit past the sixth decimal ("$0.0000009",
+ * "$0.0012345") would charge less than the break-even maths assumes.
+ * Refuse it instead of silently charging a different amount. Trailing
+ * zeros past the sixth decimal are exact and stay accepted.
+ */
+export function dollars(price) {
+  const { whole, fraction } = parsePrice(price);
+  if (/[1-9]/.test(fraction.slice(USDC_DECIMALS))) {
+    throw new Error(`price ${price} is not a whole number of micro-USDC (USDC has ${USDC_DECIMALS} decimals)`);
+  }
+  const d = Number(fraction ? `${whole}.${fraction}` : whole);
   if (!Number.isFinite(d) || d < 0) throw new Error(`bad price ${price}`);
   return d;
 }
 
-/** Price in base units of the asset: "$0.002" -> "2000" (USDC has 6 decimals). */
+/** Price in base units of the asset: "$0.002" -> "2000" (USDC has 6 decimals). Exact, never rounded. */
 export function units(price, decimals = USDC_DECIMALS) {
-  return BigInt(Math.round(dollars(price) * 10 ** decimals)).toString();
+  const { whole, fraction } = parsePrice(price);
+  if (/[1-9]/.test(fraction.slice(decimals))) {
+    throw new Error(`price ${price} is not a whole number of base units (${decimals} decimals)`);
+  }
+  return BigInt(whole + fraction.slice(0, decimals).padEnd(decimals, "0")).toString();
 }
 
 /** Rent per hour in dollars from an offer's tickPrice (micro-USDC) and intervalSeconds. */

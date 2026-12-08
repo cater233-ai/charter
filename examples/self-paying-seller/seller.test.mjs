@@ -47,6 +47,17 @@ test("break-even maths", () => {
   assert.equal(breakEvenCallsPerHour("$0.05", 0.012), 1);
   assert.equal(breakEvenCallsPerHour("$0", 0.012), Infinity);
   assert.throws(() => breakEvenCallsPerHour("0.002", 0.012), /price must look like/);
+  // USDC has 6 decimals and x402 truncates to base units, so a price that is
+  // not a whole number of micro-USDC must be refused, not charged short:
+  // "$0.0000009" used to quote amount "0" while break-even assumed it earned.
+  for (const price of ["$0.0000001", "$0.0000009", "$0.0000015", "$0.0012345"]) {
+    assert.throws(() => units(price), /not a whole number of base units/, price);
+    assert.throws(() => breakEvenCallsPerHour(price, 0.012), /not a whole number of micro-USDC/, price);
+  }
+  assert.equal(units("$0.000001"), "1");
+  assert.equal(units("$0.0010000"), "1000"); // trailing zeros past 6 decimals are exact
+  assert.equal(breakEvenCallsPerHour("$0.0010000", 0.012), 12);
+  assert.equal(units("$9007199254.740991"), "9007199254740991"); // exact, not float-rounded
   const [row] = breakEvenTable("$0.002", 0.012, [6]);
   assert.deepEqual(row, { callsPerHour: 6, earned: 0.012, rent: 0.012, net: 0 });
   const offers = [{ offerId: "a", tickPrice: "9000", intervalSeconds: 3600, home: {} }, { offerId: "b", tickPrice: "12000", intervalSeconds: 3600, home: { http: true } }];
@@ -78,6 +89,22 @@ test("a facilitator without the network fails at startup", async () => {
   const fac = await stubFacilitator({ kinds: [{ x402Version: 1, scheme: "exact", network: "base-sepolia" }] });
   try {
     await assert.rejects(createSeller({ payTo: PAY_TO, facilitatorUrl: fac.url, ledgerPath: join(tmpdir(), "none.jsonl") }));
+  } finally {
+    await fac.close();
+  }
+});
+
+test("a zero or sub-micro price fails at startup instead of quoting amount 0", async () => {
+  const fac = await stubFacilitator();
+  try {
+    for (const price of ["$0", "$0.000000", "$0.0000009", "$0.0012345"]) {
+      await assert.rejects(
+        createSeller({ payTo: PAY_TO, price, facilitatorUrl: fac.url, ledgerPath: join(tmpdir(), "none.jsonl") }),
+        /price must be at least|not a whole number/,
+        price,
+      );
+    }
+    assert.equal(fac.calls.length, 0); // refused before the facilitator is asked
   } finally {
     await fac.close();
   }

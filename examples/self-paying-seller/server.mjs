@@ -18,7 +18,7 @@ import { HTTPFacilitatorClient, FacilitatorResponseError, x402ResourceServer, x4
 import { decodePaymentResponseHeader } from "@x402/core/http";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { privateKeyToAccount } from "viem/accounts";
-import { breakEvenCallsPerHour, dollars } from "./breakeven.mjs";
+import { breakEvenCallsPerHour, units } from "./breakeven.mjs";
 
 export const NETWORK = "eip155:8453"; // Base mainnet
 export const DEFAULT_FACILITATOR = "https://facilitator.payai.network";
@@ -111,7 +111,10 @@ export async function createSeller({
   log = console.log,
 } = {}) {
   if (!/^0x[0-9a-fA-F]{40}$/.test(payTo ?? "")) throw new Error("payTo must be a 0x address");
-  dollars(price); // fail fast on a malformed price
+  // Fail fast on a price x402 cannot charge as written: units() refuses a
+  // price that is not a whole number of micro-USDC, and a zero price would
+  // quote amount "0" for a route that is meant to earn the rent.
+  if (units(price) === "0") throw new Error(`price must be at least $0.000001 (one micro-USDC), got ${price}`);
   const facilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
   const resourceServer = new x402ResourceServer(facilitator).register(NETWORK, new ExactEvmScheme());
   const x402 = new x402HTTPResourceServer(resourceServer, protectedRoutes(payTo, price));
