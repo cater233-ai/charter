@@ -43,8 +43,8 @@
 # HOME_WATCH_PAGE (homeIds or their first 8 characters, separated by spaces or commas) names
 # the homes whose late tick and lapse are alerts: the operator's own homes, which must not
 # lapse. Set, every other home's late tick says nothing and its lapse is one plain line,
-# not an alert, under left-<homeId>: a renter who stops paying is ordinary business. Unset,
-# every home alerts as before. Reachability (ssh-, onion-) alerts for every home either way:
+# not an alert, under left-<homeId>: a renter who stops paying is ordinary business. Unset
+# or empty, every home alerts as before. Reachability (ssh-, onion-) alerts for every home either way:
 # a paying tenant who cannot log in is a fault.
 # On 2026-11-16 Edison's home lapsed at 02:48Z and nobody knew for 14 hours.
 #
@@ -75,6 +75,9 @@ WARN="${HOME_LAPSE_WARN_MINUTES:-20}"
 RETENTION_DAYS="${HOME_RETENTION_DAYS:-7}"
 SKIP="$(printf '%s' "${HOME_WATCH_SKIP:-}" | tr ',' ' ')"
 PAGE="$(printf '%s' "${HOME_WATCH_PAGE:-}" | tr ',' ' ')"
+# A list of separators only (HOME_WATCH_PAGE=, left behind when the last id was
+# removed) names no home: it is the empty list, and pages like unset, not nobody.
+case "$PAGE" in *[![:space:]]*) ;; *) PAGE="" ;; esac
 ONION_GRACE="${HOME_ONION_GRACE_MINUTES:-15}"
 ONION_RESTART="${HOME_ONION_RESTART:-0}"
 ONION_MISSES="${HOME_ONION_MISSES:-3}"

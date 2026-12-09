@@ -117,5 +117,13 @@ if printf '%s\n' "$a" | grep -qE 'iiii9999|llll2222|^lapsed-kkkk'; then echo "  
 : > "$T/alerts"; out=$(run3)
 if printf '%s\n' "$(cat "$T/alerts")" | grep -q '^left-'; then echo "  FAIL: the note was sent twice"; fails=$((fails + 1)); else echo "  pass: the note is sent once"; fi
 
+# A separator-only list names no home, so it is the empty list: every home pages,
+# as with HOME_WATCH_PAGE unset, instead of nobody paging.
+: > "$T/alerts"; mkdir -p "$T/state4"
+out=$(CHARTER_OPS_ENV=/nonexistent CHARTER_DATA_DIR="$D" CHARTER_OPS_STATE="$T/state4" CHARTER_ALERT="$T/fakealert" HOME_ONION_RESTART=0 HOME_ONION_PROBE="$T/up" HOME_WATCH_PAGE="," bash "$watch" --alert); echo "$out"
+a=$(cat "$T/alerts" 2>/dev/null); echo "-- alerts:"; echo "$a"
+want "$a" '^home-iiii9999iiii9999 fail Charter home iiii9999 lapses in' "separator-only HOME_WATCH_PAGE: a late tick still alerts"
+want "$a" '^lapsed-kkkk1111kkkk1111 fail Charter home kkkk1111 lapsed$' "separator-only HOME_WATCH_PAGE: a lapse still alerts, not a plain note"
+
 echo
 if [ "$fails" = 0 ]; then echo "ok"; else echo "FAILED: $fails"; exit 1; fi
