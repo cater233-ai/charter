@@ -11,8 +11,10 @@ import type { Mention } from './x.js';
 
 export const SELF_OPTINS_FILE = 'self-optins.json';
 
-/** One binding the service wrote. `handle` has no '@' and keeps X's own casing. */
-export interface SelfOptin { handle: string; at: number; mentionId: string }
+/** One binding the service wrote. `handle` has no '@' and keeps X's own casing. `codeHash` is the hash of the
+ * opt-in code that bound it (never the code), so the bound handle can stop with that code even after the
+ * lease's payer has moved on; bindings written before it existed have none. */
+export interface SelfOptin { handle: string; at: number; mentionId: string; codeHash?: string }
 type Section = 'renters' | 'grants' | 'hosts';
 const SECTIONS: Section[] = ['renters', 'grants', 'hosts'];
 /** Keys are lowercased: payer wallets for renters, grant ids, host ids. Same shape as optins.json. */
@@ -49,7 +51,8 @@ export class SelfOptinStore {
       if (!isObj(sec)) throw bad;
       for (const [k, v] of Object.entries(sec)) {
         if (!isObj(v) || typeof v.handle !== 'string' || !X_HANDLE.test(v.handle) || typeof v.at !== 'number' || typeof v.mentionId !== 'string') throw bad;
-        out[s][k.toLowerCase()] = { handle: v.handle, at: v.at, mentionId: v.mentionId };
+        if (v.codeHash !== undefined && (typeof v.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(v.codeHash))) throw bad;
+        out[s][k.toLowerCase()] = { handle: v.handle, at: v.at, mentionId: v.mentionId, ...(v.codeHash !== undefined ? { codeHash: v.codeHash } : {}) };
       }
     }
     return out;
@@ -192,7 +195,24 @@ export async function handleOptin(deps: LoopDeps, m: Mention, parsed: ParsedOpti
   const src = deps.sources();
   if ('error' in src) return wait('optin_sources', `door data does not read: ${src.error.slice(0, 200)}`);
   const excluded = new Set([...deps.cfg.firstParty, ...deps.cfg.probes].map((w) => w.toLowerCase()));
-  const subject = subjectFor(parsed, handle, src, excluded);
+  // Revoking checks the stored binding, as it does for hosts: a renter's binding is keyed by the payer at
+  // bind time, and a later tick from another wallet overwrites the lease payer, so resolving a stop from
+  // current state would strand the binding. The code's hash finds the binding it made; the bound-handle
+  // check below still decides who may undo it.
+  let subject: { section: Section; key: string } | { refused: string } | undefined;
+  if (parsed.kind === 'code' && parsed.stop) {
+    const hash = optinHash(parsed.code);
+    try {
+      const stored = deps.selfOptins.read();
+      for (const section of SECTIONS) {
+        const key = Object.keys(stored[section]).find((k) => stored[section][k]!.codeHash === hash);
+        if (key !== undefined) subject = { section, key };
+      }
+    } catch (e) {
+      return wait('optin_store', `${SELF_OPTINS_FILE} does not read or write: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+  }
+  subject ??= subjectFor(parsed, handle, src, excluded);
   if ('refused' in subject) return skip(subject.refused);
 
   let outcome: 'bound' | 'unbound' | string = '';
@@ -207,7 +227,7 @@ export async function handleOptin(deps: LoopDeps, m: Mention, parsed: ParsedOpti
       } else {
         if (mine) return void (outcome = 'already opted in');
         if (cur !== undefined) return void (outcome = 'already bound to another handle');
-        s[subject.section][subject.key] = { handle, at: now, mentionId: m.id };
+        s[subject.section][subject.key] = { handle, at: now, mentionId: m.id, ...(parsed.kind === 'code' ? { codeHash: optinHash(parsed.code) } : {}) };
         outcome = 'bound';
       }
     });

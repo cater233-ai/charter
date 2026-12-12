@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OPTIN_CODES_FILE, OptinCodes, optinKey } from '../door/optin-codes.js';
+import { OPTIN_CODES_FILE, OptinCodes, optinHash, optinKey } from '../door/optin-codes.js';
 import type { SocialConfig } from './config.js';
 import type { SocialEvent } from './events.js';
 import { buildFactSheet, subjectOf } from './facts.js';
@@ -175,7 +175,7 @@ test('a renter posting the code from the lease read is bound to the payer wallet
   const w = world();
   const code = w.door.codeFor('lease', 'L1');
   assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code}` })), 'replied');
-  assert.deepEqual(w.selfOptins.read().renters, { [RENTER]: { handle: 'Ada_X', at: NOW, mentionId: 'm1' } });
+  assert.deepEqual(w.selfOptins.read().renters, { [RENTER]: { handle: 'Ada_X', at: NOW, mentionId: 'm1', codeHash: optinHash(code) } });
   assert.deepEqual(w.posts, [{ text: OPTIN_REPLY.bound, replyTo: 'm1' }]);
   assert.ok(w.sent.some((t) => t.startsWith('opt-in: @Ada_X is now named as a renter (0x11111111)')));
   assert.equal(w.prompts.length, 0);
@@ -284,7 +284,7 @@ test('a grantee opts in with the grant code and is bound by grant id; the code o
   assert.equal(await handleMention(w.deps, mention({ text: w.door.codeFor('lease', 'L1') })), 'skipped');
   assert.ok(w.state.get().log.some((r) => /a grant lease/.test(r.text)));
   assert.equal(await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', text: w.door.codeFor('grant', 'G1') })), 'replied');
-  assert.deepEqual(w.selfOptins.read().grants, { g1: { handle: 'Ada_X', at: NOW, mentionId: 'm2' } });
+  assert.deepEqual(w.selfOptins.read().grants, { g1: { handle: 'Ada_X', at: NOW, mentionId: 'm2', codeHash: optinHash(w.door.codeFor('grant', 'G1')) } });
   assert.ok(w.sent.some((t) => t.includes('named as a grantee (G1)') || t.includes('named as a grantee (g1)')));
   const src = readSources(w.dataDir) as Sources;
   assert.deepEqual(subjectOf({ id: 'e', kind: 'grant_approved', at: NOW, grantId: 'G1' } as SocialEvent, src, w.deps.files().optins), { named: true, name: 'Ada_X', handle: 'Ada_X' });
@@ -346,6 +346,50 @@ test('a bound host can still opt out after being dropped, removed, or changing i
     assert.equal(w.posts.at(-1)!.text, OPTIN_REPLY.unbound, `${label}: unbound reply sent`);
     assert.ok(w.sent.some((t) => t.startsWith('opt-out: @ada_x is no longer named as a host')), `${label}: Drew notified`);
   }
+});
+
+test('a bound renter can still opt out after a tick from another wallet changes the lease payer, while another handle cannot', async () => {
+  const other = '0x' + '2'.repeat(40);
+  for (const [label, payer] of [['another wallet', other], ['a first-party wallet', FUND], ['no payer', undefined]] as [string, string | undefined][]) {
+    const w = world();
+    const code = w.door.codeFor('lease', 'L1');
+    assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code}` })), 'replied', label);
+    assert.equal(w.selfOptins.read().renters[RENTER]?.handle, 'Ada_X', label);
+    // A later tick paid from elsewhere: renterTick overwrites the lease payer.
+    writeFileSync(join(w.dataDir, 'door-ledger.json'), JSON.stringify([lease({ payer })]));
+    assert.equal(
+      await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', authorId: 'a2', authorHandle: 'eve', text: `@charterbox ${code} stop` })),
+      'skipped',
+      `${label}: stranger stop refused`,
+    );
+    assert.equal(w.selfOptins.read().renters[RENTER]?.handle, 'Ada_X', `${label}: binding kept after stranger stop`);
+    assert.equal(
+      await handleMention(w.deps, mention({ id: 'm3', conversationId: 'c3', authorHandle: 'ada_x', text: `@charterbox ${code} stop` })),
+      'replied',
+      `${label}: bound handle stop succeeds`,
+    );
+    assert.deepEqual(w.selfOptins.read().renters, {}, `${label}: binding removed`);
+    assert.equal(w.posts.at(-1)!.text, OPTIN_REPLY.unbound, `${label}: unbound reply sent`);
+  }
+});
+
+test('a binding written before code hashes were stored can still stop while the payer is unchanged', async () => {
+  const w = world();
+  const code = w.door.codeFor('lease', 'L1');
+  w.selfOptins.update((o) => void (o.renters[RENTER] = { handle: 'Ada_X', at: NOW, mentionId: 'm0' }));
+  assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code} stop` })), 'replied');
+  assert.deepEqual(w.selfOptins.read().renters, {});
+});
+
+test('a bound grantee can still opt out after the grant is gone', async () => {
+  const w = world({ leases: [lease({ payer: '0x' + '9'.repeat(40) })], grants: [{ grantId: 'G1', state: 'active', leaseId: 'L1' }] });
+  const code = w.door.codeFor('grant', 'G1');
+  assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code}` })), 'replied');
+  writeFileSync(join(w.dataDir, 'grants.jsonl'), '');
+  assert.equal(await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', authorId: 'a2', authorHandle: 'eve', text: `@charterbox ${code} stop` })), 'skipped');
+  assert.equal(w.selfOptins.read().grants['g1']?.handle, 'Ada_X');
+  assert.equal(await handleMention(w.deps, mention({ id: 'm3', conversationId: 'c3', text: `@charterbox ${code} stop` })), 'replied');
+  assert.deepEqual(w.selfOptins.read().grants, {});
 });
 
 test("Drew's blocklist added after an opt-in stops the naming on the next config load", async () => {
