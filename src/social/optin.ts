@@ -197,46 +197,82 @@ export async function handleOptin(deps: LoopDeps, m: Mention, parsed: ParsedOpti
   const excluded = new Set([...deps.cfg.firstParty, ...deps.cfg.probes].map((w) => w.toLowerCase()));
   // Revoking checks the stored binding, as it does for hosts: a renter's binding is keyed by the payer at
   // bind time, and a later tick from another wallet overwrites the lease payer, so resolving a stop from
-  // current state would strand the binding. The code's hash finds the binding it made; the bound-handle
-  // check below still decides who may undo it.
+  // current state would strand the binding. The code's hash finds the bindings it made — the same code can
+  // bind again under a new payer, so there may be several, not all of them the poster's; the bound-handle
+  // check below still decides who may undo them.
   let subject: { section: Section; key: string } | { refused: string } | undefined;
+  let hashMatches: { section: Section; key: string }[] = [];
   if (parsed.kind === 'code' && parsed.stop) {
     const hash = optinHash(parsed.code);
     try {
       const stored = deps.selfOptins.read();
       for (const section of SECTIONS) {
-        const key = Object.keys(stored[section]).find((k) => stored[section][k]!.codeHash === hash);
-        if (key !== undefined) subject = { section, key };
+        for (const key of Object.keys(stored[section])) {
+          if (stored[section][key]!.codeHash === hash) hashMatches.push({ section, key });
+        }
       }
     } catch (e) {
       return wait('optin_store', `${SELF_OPTINS_FILE} does not read or write: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     }
   }
-  subject ??= subjectFor(parsed, handle, src, excluded);
-  if ('refused' in subject) return skip(subject.refused);
+  // With no hash match at all, fall through to the old resolution: a legacy binding with no stored hash
+  // still stops while the payer is unchanged, and a stranger is still refused by the bound-handle check.
+  if (hashMatches.length === 0) {
+    subject = subjectFor(parsed, handle, src, excluded);
+    if ('refused' in subject) return skip(subject.refused);
+  }
 
   let outcome: 'bound' | 'unbound' | string = '';
+  let acted: { section: Section; key: string }[] = [];
   try {
     deps.selfOptins.update((s) => {
-      const cur = s[subject.section][subject.key];
+      if (hashMatches.length > 0) {
+        // Re-check inside the update: unbind every match that is the poster's, and only those.
+        acted = hashMatches.filter(({ section, key }) => s[section][key]?.handle.toLowerCase() === handle.toLowerCase());
+        if (acted.length === 0) return void (outcome = 'stop from a handle that is not opted in');
+        for (const { section, key } of acted) delete s[section][key];
+        outcome = 'unbound';
+        return;
+      }
+      const subj = subject as { section: Section; key: string };
+      const cur = s[subj.section][subj.key];
       const mine = cur !== undefined && cur.handle.toLowerCase() === handle.toLowerCase();
       if (parsed.stop) {
         if (!mine) return void (outcome = 'stop from a handle that is not opted in');
-        delete s[subject.section][subject.key];
+        delete s[subj.section][subj.key];
+        acted = [subj];
         outcome = 'unbound';
       } else {
         if (mine) return void (outcome = 'already opted in');
         if (cur !== undefined) return void (outcome = 'already bound to another handle');
-        s[subject.section][subject.key] = { handle, at: now, mentionId: m.id, ...(parsed.kind === 'code' ? { codeHash: optinHash(parsed.code) } : {}) };
+        s[subj.section][subj.key] = { handle, at: now, mentionId: m.id, ...(parsed.kind === 'code' ? { codeHash: optinHash(parsed.code) } : {}) };
+        acted = [subj];
         outcome = 'bound';
       }
     });
   } catch (e) {
     return wait('optin_store', `${SELF_OPTINS_FILE} does not read or write: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
+  if (outcome === 'stop from a handle that is not opted in' && hashMatches.length > 0) {
+    // The hash matched only other handles' bindings. The poster may still hold a legacy binding with no
+    // stored hash under the lease's current payer; give that the old resolution before refusing.
+    const legacy = subjectFor(parsed, handle, src, excluded);
+    if ('refused' in legacy) return skip(outcome);
+    try {
+      deps.selfOptins.update((s) => {
+        const cur = s[legacy.section][legacy.key];
+        if (cur === undefined || cur.handle.toLowerCase() !== handle.toLowerCase()) return;
+        delete s[legacy.section][legacy.key];
+        acted = [legacy];
+        outcome = 'unbound';
+      });
+    } catch (e) {
+      return wait('optin_store', `${SELF_OPTINS_FILE} does not read or write: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+  }
   if (outcome !== 'bound' && outcome !== 'unbound') return skip(outcome);
 
-  const who = `${NOUN[subject.section]} (${subject.key.slice(0, 10)})`;
+  const who = acted.map(({ section, key }) => `${NOUN[section]} (${key.slice(0, 10)})`).join(', ');
   note(`${outcome} @${handle} as ${who}`);
   await tell(deps.tg, outcome === 'bound' ? `opt-in: @${handle} is now named as ${who}. To undo it, add the handle to blocklist.json.` : `opt-out: @${handle} is no longer named as ${who}.`);
 
