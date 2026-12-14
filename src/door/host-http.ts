@@ -83,9 +83,17 @@ export interface DoorPayer {
   account: LocalAccount;
   /**
    * fetch that pays one host's 402 for one tick at most `tickPrice`, from that host's channel, and nothing else.
-   * `onDeposit` is called when a payment it signs carries a deposit.
+   * `onDeposit` is called when a payment it signs carries a deposit; `onVoucher` is called with the channel id and
+   * cumulative `maxClaimableAmount` whenever a voucher is signed; `onUnanswered` is called when a signed payment
+   * was sent and no answer came back.
    */
-  paidFetch(offer: Offer, tickPrice: Micro, onDeposit?: () => void, onUnanswered?: () => void): typeof fetch;
+  paidFetch(
+    offer: Offer,
+    tickPrice: Micro,
+    onDeposit?: () => void,
+    onVoucher?: (channelId: string, maxClaimable: bigint) => void,
+    onUnanswered?: () => void,
+  ): typeof fetch;
   /** What the door's channel records say this host has charged so far, summed over its channels. */
   charged(hostId: string): Promise<bigint>;
   /** `charged`, read synchronously: for the capital allocator, which answers at once. */
@@ -478,7 +486,7 @@ export function doorPayer(o: {
       for (const key of await channelKeys(hostChannelDir(o.channelDir, hostId))) sum += amountOf((await storage.get(key))?.chargedCumulativeAmount);
       return sum;
     },
-    paidFetch(offer, tickPrice, onDepositSigned, onUnanswered) {
+    paidFetch(offer, tickPrice, onDepositSigned, onVoucherSigned, onUnanswered) {
       const dir = hostChannelDir(o.channelDir, offer.hostId);
       const storage = storageOf(offer.hostId);
       const keep = paysOnly(offer, tickPrice);
@@ -580,8 +588,16 @@ export function doorPayer(o: {
               deposit?: { amount?: unknown; authorization?: { erc3009Authorization?: { validBefore?: unknown } } };
               voucher?: { channelId?: unknown; maxClaimableAmount?: unknown };
             };
-            if (typeof p.voucher?.channelId === 'string') unanswered = { channelId: p.voucher.channelId.toLowerCase(), max: amountOf(String(p.voucher.maxClaimableAmount)) };
-            if (typeof p.voucher?.channelId === 'string') await keepConfig(dir, p.voucher.channelId.toLowerCase(), p.channelConfig);
+            if (typeof p.voucher?.channelId === 'string') {
+              const ch = p.voucher.channelId.toLowerCase();
+              unanswered = { channelId: ch, max: amountOf(String(p.voucher.maxClaimableAmount)) };
+              await keepConfig(dir, ch, p.channelConfig);
+              // Only count non-deposit vouchers as immediate tick spend: a failed deposit tick is already
+              // held pending by `pending` (and cannot be claimed on chain unless the deposit itself lands).
+              if (p.type === 'voucher' && typeof p.voucher.maxClaimableAmount === 'string' && /^\d+$/.test(p.voucher.maxClaimableAmount)) {
+                onVoucherSigned?.(ch, BigInt(p.voucher.maxClaimableAmount));
+              }
+            }
             if (p.type !== 'deposit' || typeof p.deposit?.amount !== 'string' || typeof p.voucher?.channelId !== 'string') return;
             const channelId = p.voucher.channelId.toLowerCase();
             // Funding pins the config: the first deposit, or the first into a new config once nothing was at risk.
@@ -702,16 +718,26 @@ export function httpHostApi(
   const price = d.tickPrice ?? o.tickPrice;
   const base = o.url.replace(/\/+$/, '');
   const free = d.fetch ?? fetch;
-  // Ticks run one at a time per host (the queue), so one flag serves the tick in flight.
+  // Ticks run one at a time per host (the queue), so one flag and map serve the tick in flight.
   let depositing = false;
   let extend: (() => void) | undefined;
   let unanswered = false;
-  const paid = d.payer.paidFetch(o, price, () => {
-    depositing = true;
-    extend?.();
-  }, () => {
-    unanswered = true;
-  });
+  const signedByChannel = new Map<string, bigint>();
+  const paid = d.payer.paidFetch(
+    o,
+    price,
+    () => {
+      depositing = true;
+      extend?.();
+    },
+    (channelId, maxClaimable) => {
+      const prev = signedByChannel.get(channelId);
+      if (prev === undefined || maxClaimable > prev) signedByChannel.set(channelId, maxClaimable);
+    },
+    () => {
+      unanswered = true;
+    },
+  );
   let spent: Micro = 0n;
   const counted = new Set<string>();
 
@@ -764,10 +790,19 @@ export function httpHostApi(
       const deadline = opts?.deadline;
       return d.queue.run(o.hostId, deadline, async (): Promise<TickResult> => {
         if (counted.has(key)) throw new HostError(409, 'duplicate');
-        // The cost is what the channel record moved, whatever the status: a host may settle and still answer 500.
+        // The cost is what the channel record moved plus any signed voucher the host did not acknowledge
+        // in PAYMENT-RESPONSE: once signed and sent, the host can claim it on chain regardless of HTTP status.
         const before = await d.payer.charged(o.hostId);
         const settle = async (): Promise<void> => {
-          const moved = (await d.payer.charged(o.hostId)) - before;
+          let unacked = 0n;
+          if (signedByChannel.size > 0) {
+            const byId = new Map((await d.payer.channels(o.hostId)).map((c) => [c.channelId.toLowerCase(), c.charged]));
+            for (const [ch, signedMax] of signedByChannel) {
+              const recorded = byId.get(ch) ?? 0n;
+              if (signedMax > recorded) unacked += signedMax - recorded;
+            }
+          }
+          const moved = (await d.payer.charged(o.hostId)) + unacked - before;
           if (moved > 0n) {
             spent += moved;
             counted.add(key);
@@ -776,6 +811,7 @@ export function httpHostApi(
         let a: Answer;
         depositing = false;
         unanswered = false;
+        signedByChannel.clear();
         try {
           a = await send('POST', `/v1/leases/${leaseId}/ticks`, { index }, paid, deadline, (x) => (extend = x));
           extend = undefined;
@@ -788,8 +824,9 @@ export function httpHostApi(
             if (depositing) throw new DepositTimeoutError();
           } else {
             await settle();
-            if (unanswered) {
+            if (unanswered && signedByChannel.size === 0) {
               // Sent and never answered (the connection dropped): as with a timeout, it may have been paid.
+              // A signed voucher is already booked by settle() above; this covers a deposit, which is not.
               spent += price;
               counted.add(key);
             }
