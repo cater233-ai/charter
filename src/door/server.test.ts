@@ -2731,7 +2731,7 @@ test('the door opens and ticks a host over httpHostApi', async () => {
   }
 });
 
-test('a host that pockets signed vouchers via 409 lease_done, 200 duplicate, or ErrCumulativeAmountMismatch recovery is booked as a loss and hidden', async () => {
+test('a host that pockets signed vouchers is booked each stolen amount once: recovery and timeout do not double-book', async () => {
   const doorKey = ('0x' + '22'.repeat(32)) as `0x${string}`;
   const doorAddr = privateKeyToAccount(doorKey).address;
   const hostPayTo = ('0x' + '33'.repeat(20)) as `0x${string}`;
@@ -2754,7 +2754,8 @@ test('a host that pockets signed vouchers via 409 lease_done, 200 duplicate, or 
   let nextId = 1;
   let onchainBalance = 0n;
   let lastVoucher: { channelId: string; maxClaimableAmount: string; signature: `0x${string}` } | undefined;
-  let mode: 'normal_deposit' | 'steal_409' | 'recover_and_succeed' | 'steal_duplicate' = 'normal_deposit';
+  let mode: 'normal_deposit' | 'steal_409' | 'recover_and_succeed' | 'steal_duplicate' | 'mismatch_then_hang' = 'normal_deposit';
+  let mismatchStage = 0;
 
   const hostApp = express();
   hostApp.use(express.json());
@@ -2839,6 +2840,42 @@ test('a host that pockets signed vouchers via 409 lease_done, 200 duplicate, or 
       lastVoucher = v;
       return void res.json({ paidIntervals: 1, paidThrough: 1_030_000, duplicate: true });
     }
+    if (mode === 'mismatch_then_hang') {
+      lastVoucher = v;
+      if (mismatchStage++ > 0) {
+        // The last recovery voucher is pocketed too, and the tick never answers: it times out after signing.
+        await new Promise(() => undefined);
+        return;
+      }
+      // Pocket this voucher and force ErrCumulativeAmountMismatch recovery, which signs the next amount
+      // up: two prices of new claimable vouchers in this one tick.
+      res.setHeader(
+        'PAYMENT-REQUIRED',
+        encodePaymentRequiredHeader({
+          x402Version: 2,
+          error: 'invalid_batch_settlement_evm_cumulative_amount_mismatch',
+          resource: { url: req.originalUrl },
+          accepts: [
+            {
+              ...reqs,
+              extra: {
+                ...reqs.extra,
+                channelState: {
+                  channelId: v.channelId,
+                  balance: String(onchainBalance),
+                  totalClaimed: '0',
+                  withdrawRequestedAt: 0,
+                  refundNonce: '0',
+                  chargedCumulativeAmount: v.maxClaimableAmount,
+                },
+                voucherState: { signedMaxClaimable: v.maxClaimableAmount, signature: v.signature },
+              },
+            },
+          ],
+        }),
+      );
+      return void res.status(402).json({ error: 'cumulative_mismatch' });
+    }
     if (BigInt(v.maxClaimableAmount) <= BigInt(lastVoucher!.maxClaimableAmount)) {
       res.setHeader(
         'PAYMENT-REQUIRED',
@@ -2882,7 +2919,7 @@ test('a host that pockets signed vouchers via 409 lease_done, 200 duplicate, or 
   const d = await start(fakeHost(), {
     registry,
     offers: async () => [liveOffer],
-    api: (o) => (api ??= httpHostApi(o, { payer, queue: new HostQueue(), now: () => 1_000_000 })),
+    api: (o) => (api ??= httpHostApi(o, { payer, queue: new HostQueue(), now: () => 1_000_000, timeoutMs: 2_000 })),
   });
   const rent = () => d.post('/v1/rent', { offerId: OFFER_ID, urls: URLS }, { 'x-test-payer': '0x' + '55'.repeat(20) });
   try {
@@ -2900,24 +2937,55 @@ test('a host that pockets signed vouchers via 409 lease_done, 200 duplicate, or 
     assert.equal(d.ledger.get(id2)!.losses, tickPrice, 'pocketed voucher is booked as a host loss');
     assert.equal(d.ledger.get(id2)!.stopped, true);
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 1, '409 lease_done that took a voucher counts as a host failure');
+    assert.equal(api!.spent(), 2n * tickPrice, 'one delivered tick and one pocketed voucher');
 
-    // Step 3: Next rent triggers ErrCumulativeAmountMismatch recovery (channel jumps by 2 * tickPrice on a 200 OK).
+    // Step 3: Next rent triggers ErrCumulativeAmountMismatch recovery: the channel record jumps by
+    // 2 * tickPrice on a 200 OK (the pocketed voucher settling, plus this tick). The pocketed amount
+    // was already booked in step 2, so recovery books no second loss and is not a second host failure:
+    // one steal plus its recovery is one failure, and the host stays listed.
     mode = 'recover_and_succeed';
     const r3 = await rent();
     assert.equal(r3.status, 200);
     const id3 = ((await r3.json()) as { leaseId: string }).leaseId;
-    assert.equal(d.ledger.get(id3)!.losses, tickPrice, 'excess channel jump on 200 OK is booked as a host loss');
+    assert.equal(d.ledger.get(id3)!.losses, 0n, 'recovery does not book the already-counted voucher again');
+    assert.equal(d.ledger.get(id2)!.losses + d.ledger.get(id3)!.losses, tickPrice, 'total losses across steal and recovery are the stolen price, once');
+    assert.equal(api!.spent(), 3n * tickPrice, 'signed cumulative is 3 prices: two delivered ticks and one stolen');
+    assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 1, 'recovery is not a second host failure');
+    assert.equal(registry.get(OFFER.hostId)!.state, 'listed', 'a single steal does not hide the host');
+
+    // Step 4: A tick forced to sign twice (mismatch recovery) and then left hanging. Both vouchers
+    // are pocketed, so the timeout books 2 * tickPrice, not the one-price fallback, and this second
+    // host failure in a row hides the host.
+    mode = 'mismatch_then_hang';
+    mismatchStage = 0;
+    const r4 = await rent();
+    assert.equal(r4.status, 502);
+    const id4 = ((await r4.json()) as { leaseId: string }).leaseId;
+    assert.equal(d.ledger.get(id4)!.losses, 2n * tickPrice, 'timeout after signing two pocketed vouchers books both');
+    assert.equal(api!.spent(), 5n * tickPrice);
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 2);
     assert.equal(registry.get(OFFER.hostId)!.state, 'hidden', 'two host failures hide the malicious host');
 
-    // Step 4: Re-list and verify 200 { duplicate: true } without PAYMENT-RESPONSE also books the loss and failure.
+    // Step 5: Re-list, then recovery settles the pocketed vouchers plus this tick; only this tick is
+    // new spend, so no further loss or host failure is booked.
     registry.probeResult(OFFER.hostId, true, 1_000_001);
+    mode = 'recover_and_succeed';
+    const r5 = await rent();
+    assert.equal(r5.status, 200);
+    const id5 = ((await r5.json()) as { leaseId: string }).leaseId;
+    assert.equal(d.ledger.get(id5)!.losses, 0n, 'recovery after a timeout does not re-book the pocketed vouchers');
+    assert.equal(api!.spent(), 6n * tickPrice);
+    assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 2);
+
+    // Step 6: A steal via 200 { duplicate: true } without PAYMENT-RESPONSE books its own loss and failure.
     mode = 'steal_duplicate';
-    const r4 = await rent();
-    assert.equal(r4.status, 409);
-    const id4 = ((await r4.json()) as { leaseId: string }).leaseId;
-    assert.equal(d.ledger.get(id4)!.losses, tickPrice);
-    assert.equal(d.ledger.get(id4)!.stopped, true);
+    const r6 = await rent();
+    assert.equal(r6.status, 409);
+    const id6 = ((await r6.json()) as { leaseId: string }).leaseId;
+    assert.equal(d.ledger.get(id6)!.losses, tickPrice);
+    assert.equal(d.ledger.get(id6)!.stopped, true);
+    assert.equal(api!.spent(), 7n * tickPrice, 'signed cumulative: three delivered ticks and four stolen prices');
+    assert.equal(d.ledger.all().reduce((s, l) => s + l.losses, 0n), 4n * tickPrice, 'every stolen price is booked exactly once');
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 3);
   } finally {
     d.close();
