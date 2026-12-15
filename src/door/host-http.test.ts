@@ -1169,7 +1169,8 @@ test('the same hostile hosts against charter-core: it decides every voucher as t
     assert.equal(same, asked);
     const said = readFileSync(join(dir, 'core.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { kind: string; core?: string }).filter((l) => l.kind === 'answer');
     const refusals = said.filter((l) => l.core === 'no charged').length;
-    assert.ok(asked > 500 && refusals > 50, `${asked} questions, ${refusals} refused`);
+    // Fewer refusals than main's 64: a pocketed voucher is booked as spent, so mismatch recovery may build on it.
+    assert.ok(asked > 500 && refusals > 20, `${asked} questions, ${refusals} refused`);
     console.log(`${CORE_PROGRAM}: ${asked} questions from hostile hosts, ${refusals} refused, all answered as the door did`);
   } finally {
     await core.stop();
