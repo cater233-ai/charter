@@ -2598,7 +2598,7 @@ test('the door opens and ticks a host over httpHostApi', async () => {
   }
 });
 
-test('a host that pockets signed vouchers is booked each stolen amount once: recovery and timeout do not double-book', async () => {
+test('a host that pockets signed vouchers is booked each stolen amount once: recovery does not double-book, a mismatch signs no second voucher', async () => {
   const doorKey = ('0x' + '22'.repeat(32)) as `0x${string}`;
   const doorAddr = privateKeyToAccount(doorKey).address;
   const hostPayTo = ('0x' + '33'.repeat(20)) as `0x${string}`;
@@ -2820,28 +2820,28 @@ test('a host that pockets signed vouchers is booked each stolen amount once: rec
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 1, 'recovery is not a second host failure');
     assert.equal(registry.get(OFFER.hostId)!.state, 'listed', 'a single steal does not hide the host');
 
-    // Step 4: A tick forced to sign twice (mismatch recovery) and then left hanging. Both vouchers
-    // are pocketed, so the timeout books 2 * tickPrice, not the one-price fallback, and this second
-    // host failure in a row hides the host.
+    // Step 4: A tick whose voucher is pocketed and answered with a mismatch claiming it. The door signs
+    // no second voucher for the same tick (one price per tick), books the pocketed price once, and this
+    // second host failure in a row hides the host.
     mode = 'mismatch_then_hang';
     mismatchStage = 0;
     const r4 = await rent();
     assert.equal(r4.status, 502);
     const id4 = ((await r4.json()) as { leaseId: string }).leaseId;
-    assert.equal(d.ledger.get(id4)!.losses, 2n * tickPrice, 'timeout after signing two pocketed vouchers books both');
-    assert.equal(api!.spent(), 5n * tickPrice);
+    assert.equal(d.ledger.get(id4)!.losses, tickPrice, 'the pocketed voucher is booked once, with no second signing');
+    assert.equal(api!.spent(), 4n * tickPrice);
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 2);
     assert.equal(registry.get(OFFER.hostId)!.state, 'hidden', 'two host failures hide the malicious host');
 
-    // Step 5: Re-list, then recovery settles the pocketed vouchers plus this tick; only this tick is
+    // Step 5: Re-list, then recovery settles the pocketed voucher plus this tick; only this tick is
     // new spend, so no further loss or host failure is booked.
     registry.probeResult(OFFER.hostId, true, 1_000_001);
     mode = 'recover_and_succeed';
     const r5 = await rent();
     assert.equal(r5.status, 200);
     const id5 = ((await r5.json()) as { leaseId: string }).leaseId;
-    assert.equal(d.ledger.get(id5)!.losses, 0n, 'recovery after a timeout does not re-book the pocketed vouchers');
-    assert.equal(api!.spent(), 6n * tickPrice);
+    assert.equal(d.ledger.get(id5)!.losses, 0n, 'recovery does not re-book the pocketed voucher');
+    assert.equal(api!.spent(), 5n * tickPrice);
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 2);
 
     // Step 6: A steal via 200 { duplicate: true } without PAYMENT-RESPONSE books its own loss and failure.
@@ -2851,8 +2851,8 @@ test('a host that pockets signed vouchers is booked each stolen amount once: rec
     const id6 = ((await r6.json()) as { leaseId: string }).leaseId;
     assert.equal(d.ledger.get(id6)!.losses, tickPrice);
     assert.equal(d.ledger.get(id6)!.stopped, true);
-    assert.equal(api!.spent(), 7n * tickPrice, 'signed cumulative: three delivered ticks and four stolen prices');
-    assert.equal(d.ledger.all().reduce((s, l) => s + l.losses, 0n), 4n * tickPrice, 'every stolen price is booked exactly once');
+    assert.equal(api!.spent(), 6n * tickPrice, 'signed cumulative: three delivered ticks and three stolen prices');
+    assert.equal(d.ledger.all().reduce((s, l) => s + l.losses, 0n), 3n * tickPrice, 'every stolen price is booked exactly once');
     assert.equal(registry.get(OFFER.hostId)!.leases.hostFailed, 3);
   } finally {
     d.close();

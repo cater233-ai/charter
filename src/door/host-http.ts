@@ -282,8 +282,9 @@ async function writePin(dir: string, pin: Pin): Promise<void> {
 }
 
 /**
- * Per channel, the highest voucher the door sent and got no answer to (`unanswered.json` in the host's dir). Its
- * tick was booked as spent then, so the host may say later that it charged it (see `paidFetch`).
+ * Per channel, the highest voucher the door sent and the host never acknowledged in its channel record
+ * (`unanswered.json` in the host's dir): no answer at all, or an answer that pocketed it. Its tick was booked
+ * as spent then, so the host may say later that it charged it (see `paidFetch`).
  */
 const unansweredFile = (dir: string): string => join(dir, 'unanswered.json');
 
@@ -528,11 +529,23 @@ export function doorPayer(o: {
         let chargedAtStart: bigint | undefined;
         /** The voucher sent and not answered yet. */
         let unanswered: { channelId: string; max: bigint } | undefined;
+        /** The last non-deposit voucher signed by this call, answered or not. */
+        let signedVoucher: { channelId: string; max: bigint } | undefined;
+        /**
+         * A signed voucher the channel record still does not show at the end of the call was pocketed (or its
+         * answer was lost) and booked as spent by the caller: remember it like an unanswered one, so a later
+         * tick's mismatch recovery may build on it instead of being refused as an overcharge.
+         */
+        const noteBooked = async (): Promise<void> => {
+          if (!signedVoucher) return;
+          const recorded = amountOf((await storage.get(signedVoucher.channelId))?.chargedCumulativeAmount);
+          if (signedVoucher.max > recorded) noteUnanswered(dir, signedVoucher.channelId, signedVoucher.max);
+        };
         /**
          * The x402 client signs a second voucher when the host answers the first with a "mismatch" 402, on top of
          * whatever the host says it charged: a host that names the voucher just sent is paid twice for one tick
          * (done to the door on 2026-12-15). So a later signature of one call may build only on what was charged
-         * before the call, or on a voucher that went unanswered and was booked as spent.
+         * before the call, or on a voucher that went unacknowledged and was booked as spent.
          */
         const overcharged = async (r: PaymentRequirements): Promise<boolean> => {
           const id = channelOf(r);
@@ -602,7 +615,8 @@ export function doorPayer(o: {
               // risk signing the same amount again uncounted. The per-channel baseline in `httpHostApi`
               // keeps a later recovery that settles this voucher from booking it a second time.
               if (p.type === 'voucher' && typeof p.voucher.maxClaimableAmount === 'string' && /^\d+$/.test(p.voucher.maxClaimableAmount)) {
-                onVoucherSigned?.(ch, BigInt(p.voucher.maxClaimableAmount));
+                signedVoucher = { channelId: ch, max: BigInt(p.voucher.maxClaimableAmount) };
+                onVoucherSigned?.(ch, signedVoucher.max);
               }
             }
             if (p.type !== 'deposit' || typeof p.deposit?.amount !== 'string' || typeof p.voucher?.channelId !== 'string') return;
@@ -631,8 +645,11 @@ export function doorPayer(o: {
           return res;
         };
         try {
-          return await wrapFetchWithPayment(asked, client)(input, init);
+          const res = await wrapFetchWithPayment(asked, client)(input, init);
+          await noteBooked();
+          return res;
         } catch (e) {
+          await noteBooked().catch(() => undefined);
           // `unanswered` is set only between signing and an answer: past a refusal nothing was sent.
           const lost = unanswered as { channelId: string; max: bigint } | undefined;
           if (lost && !refused.pending && !refused.capped && !refused.unexpected) {
