@@ -374,6 +374,29 @@ test('a bound grantee can still opt out after the grant is gone, while another h
   assert.deepEqual(w.selfOptins.read().grants, {});
 });
 
+test('a code stop removes only this lease or grant binding: the same handle bound elsewhere survives', async () => {
+  const otherPayer = '0x' + '3'.repeat(40);
+  const w = world({
+    leases: [lease(), lease({ leaseId: 'L2', payer: otherPayer }), lease({ leaseId: 'L3', payer: '0x' + '9'.repeat(40) })],
+    grants: [{ grantId: 'G1', state: 'active', leaseId: 'L3' }, { grantId: 'G2', state: 'active', leaseId: 'L3' }],
+  });
+  const code1 = w.door.codeFor('lease', 'L1');
+  const code2 = w.door.codeFor('lease', 'L2');
+  assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code1}` })), 'replied');
+  // Later binds/stops hit the per-author reply cap ('silent'); the bindings below are what counts.
+  await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', text: `@charterbox ${code2}` }));
+  await handleMention(w.deps, mention({ id: 'm3', conversationId: 'c3', text: `@charterbox ${w.door.codeFor('grant', 'G1')}` }));
+  await handleMention(w.deps, mention({ id: 'm4', conversationId: 'c4', text: `@charterbox ${w.door.codeFor('grant', 'G2')}` }));
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters).sort(), [RENTER, otherPayer].sort());
+  assert.deepEqual(Object.keys(w.selfOptins.read().grants).sort(), ['g1', 'g2']);
+  // The first lease's payer changes after binding; its stop still clears its own binding only.
+  writeFileSync(join(w.dataDir, 'door-ledger.json'), JSON.stringify([lease({ payer: '0x' + '2'.repeat(40) }), lease({ leaseId: 'L2', payer: otherPayer }), lease({ leaseId: 'L3', payer: '0x' + '9'.repeat(40) })]));
+  await handleMention(w.deps, mention({ id: 'm5', conversationId: 'c5', text: `@charterbox ${code1} stop` }));
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters), [otherPayer], 'other lease binding survives');
+  await handleMention(w.deps, mention({ id: 'm6', conversationId: 'c6', text: `@charterbox ${w.door.codeFor('grant', 'G1')} stop` }));
+  assert.deepEqual(Object.keys(w.selfOptins.read().grants), ['g2'], 'other grant binding survives');
+});
+
 test("Drew's blocklist added after an opt-in stops the naming on the next config load", async () => {
   const w = world();
   await handleMention(w.deps, mention({ text: w.door.codeFor('lease', 'L1') }));
