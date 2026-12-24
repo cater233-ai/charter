@@ -141,16 +141,25 @@ function subjectFor(p: Exclude<ParsedOptin, { kind: 'malformed' }>, handle: stri
   if (!row) return { refused: 'unknown code' };
   // Revoking checks the stored binding, as for hosts: a renter binding is keyed by the payer at bind time,
   // and a later tick from another wallet overwrites the lease payer, so resolving a stop from current state
-  // (payer, grant, exclusion) can strand it. Deletion stays scoped to this code's row, though: a grant stop
-  // removes only that grant's binding, and a lease stop removes the poster's bindings keyed by this lease's
-  // current payer or by a wallet no other lease currently names as payer (a payer this lease had at bind
-  // time) — a binding another lease's payer keys survives. Nothing new is stored.
+  // (payer, grant, exclusion) can strand it. The row itself comes from optin-codes.jsonl, which the door
+  // appends to when it first serves a code (OptinCodes.codeFor) and readSources reads apart from
+  // grants.jsonl, so deleting a grant does not delete its code row and a grantee stop still resolves.
+  // Deletion stays scoped to this code's row as far as stored state allows: a grant stop removes only that
+  // grant's binding, and a lease stop removes the poster's bindings keyed by this lease's current payer or
+  // by a wallet no other lease currently names as payer. That orphan arm is broader than "this lease's old
+  // payer": nothing stored links an orphan key back to a lease (and nothing new is stored), so one stop
+  // also clears the poster's unrelated orphaned bindings, e.g. from an ended lease. That is the accepted
+  // trade-off — the alternative strands the payer-changed binding this fixes, and only the poster's own
+  // bindings ever go. A binding another lease's current payer keys survives, unless that payer is also
+  // this lease's: bindings are keyed by payer alone, so two leases sharing a payer share one binding and
+  // either lease's stop removes it for both. Keys are lowercased at bind time and again on store read;
+  // revocable lowercases too, so a mixed-case stored key cannot slip past the sibling check.
   if (p.stop) {
     if (row.kind === 'grant') return { section: 'grants', key: row.id.toLowerCase() };
     if (src.grants.some((g) => g.leaseId === row.id)) return { refused: 'a grant lease: the grant has its own code' };
     const current = src.leases.find((l) => l.leaseId === row.id)?.payer?.toLowerCase();
     const otherPayers = new Set(src.leases.filter((l) => l.leaseId !== row.id && l.payer).map((l) => l.payer!.toLowerCase()));
-    return { section: 'renters', key: current ?? '', revocable: (k) => k === current || !otherPayers.has(k) };
+    return { section: 'renters', key: current ?? '', revocable: (k) => { const key = k.toLowerCase(); return key === current || !otherPayers.has(key); } };
   }
   if (row.kind === 'grant') {
     const g = src.grants.find((x) => x.grantId === row.id);

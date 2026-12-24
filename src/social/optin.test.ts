@@ -397,6 +397,48 @@ test('a code stop removes only this lease or grant binding: the same handle boun
   assert.deepEqual(Object.keys(w.selfOptins.read().grants), ['g2'], 'other grant binding survives');
 });
 
+test('a lease stop also clears the poster\'s unrelated orphaned binding: nothing stored links an orphan key to a lease', async () => {
+  // Accepted trade-off, pinned: the orphan arm cannot tell this lease's old payer from another lease's,
+  // so a binding orphaned by an ended/payer-changed lease goes too. A sibling another lease still names survives.
+  const orphanPayer = '0x' + '3'.repeat(40);
+  const siblingPayer = '0x' + '5'.repeat(40);
+  const w = world({ leases: [lease(), lease({ leaseId: 'L2', payer: orphanPayer }), lease({ leaseId: 'L3', payer: siblingPayer })] });
+  const code1 = w.door.codeFor('lease', 'L1');
+  await handleMention(w.deps, mention({ text: `@charterbox ${code1}` }));
+  await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', text: `@charterbox ${w.door.codeFor('lease', 'L2')}` }));
+  await handleMention(w.deps, mention({ id: 'm3', conversationId: 'c3', text: `@charterbox ${w.door.codeFor('lease', 'L3')}` }));
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters).sort(), [RENTER, orphanPayer, siblingPayer].sort());
+  // Both L1 and L2 change payer; L3 still names its payer.
+  writeFileSync(join(w.dataDir, 'door-ledger.json'), JSON.stringify([lease({ payer: '0x' + '2'.repeat(40) }), lease({ leaseId: 'L2', payer: '0x' + '6'.repeat(40) }), lease({ leaseId: 'L3', payer: siblingPayer })]));
+  await handleMention(w.deps, mention({ id: 'm4', conversationId: 'c4', text: `@charterbox ${code1} stop` }));
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters), [siblingPayer], 'own and unrelated orphan bindings cleared, named sibling survives');
+});
+
+test('a mixed-case stored key does not defeat the sibling protection, and a mixed-case own key still stops', async () => {
+  const ownPayer = '0x' + 'cd'.repeat(20);
+  const siblingPayer = '0x' + 'ab'.repeat(20);
+  const w = world({ leases: [lease({ payer: '0x' + 'Cd'.repeat(20) }), lease({ leaseId: 'L2', payer: '0x' + 'aB'.repeat(20) })] });
+  const code1 = w.door.codeFor('lease', 'L1');
+  // Bindings as a checksummed/mixed-case writer could have stored them, straight into the file.
+  const file = (w.selfOptins as unknown as { file: string }).file;
+  writeFileSync(file, JSON.stringify({ renters: {
+    ['0x' + 'CD'.repeat(20)]: { handle: 'Ada_X', at: NOW, mentionId: 'm0' },
+    ['0x' + 'AB'.repeat(20)]: { handle: 'Ada_X', at: NOW, mentionId: 'm0' },
+  }, grants: {}, hosts: {} }));
+  assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${code1} stop` })), 'replied');
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters), [siblingPayer], 'mixed-case sibling survives');
+  assert.ok(!(ownPayer in w.selfOptins.read().renters), 'mixed-case own binding removed');
+});
+
+test('two leases sharing one payer share one binding: either lease\'s stop removes it for both', async () => {
+  // Inherent to payer-keyed bindings, pinned: there is a single RENTER-keyed binding, not one per lease.
+  const w = world({ leases: [lease(), lease({ leaseId: 'L2', payer: RENTER })] });
+  assert.equal(await handleMention(w.deps, mention({ text: `@charterbox ${w.door.codeFor('lease', 'L1')}` })), 'replied');
+  assert.deepEqual(Object.keys(w.selfOptins.read().renters), [RENTER]);
+  await handleMention(w.deps, mention({ id: 'm2', conversationId: 'c2', text: `@charterbox ${w.door.codeFor('lease', 'L2')} stop` }));
+  assert.deepEqual(w.selfOptins.read().renters, {}, 'the shared binding is gone for the first lease too');
+});
+
 test("Drew's blocklist added after an opt-in stops the naming on the next config load", async () => {
   const w = world();
   await handleMention(w.deps, mention({ text: w.door.codeFor('lease', 'L1') }));
